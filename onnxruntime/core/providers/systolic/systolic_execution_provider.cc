@@ -154,6 +154,33 @@ Status SystolicExecutionProvider::OnRunStart() {
   return Status::OK();
 }
 
+#ifdef SYSTOLIC_FP32
+namespace {
+// True for the two Add nodes of an exported LayerNorm that ORT's LayerNormFusion matches
+// (X -> ReduceMean -> Sub -> Pow -> ReduceMean -> Add -> Sqrt -> Div -> Mul -> Add):
+// the epsilon Add (ReduceMean parent, Sqrt child) and the beta Add (Mul parent whose Div
+// parent has a Sqrt parent). LayerNormFusion requires every node of the pattern on one EP.
+bool IsLayerNormPatternAdd(const Node& add) {
+  bool reduce_mean_parent = false;
+  for (auto in = add.InputNodesBegin(); in != add.InputNodesEnd(); ++in) {
+    if (in->OpType() == "ReduceMean") reduce_mean_parent = true;
+    if (in->OpType() != "Mul") continue;
+    for (auto div = in->InputNodesBegin(); div != in->InputNodesEnd(); ++div) {
+      if (div->OpType() != "Div") continue;
+      for (auto sq = div->InputNodesBegin(); sq != div->InputNodesEnd(); ++sq) {
+        if (sq->OpType() == "Sqrt") return true;
+      }
+    }
+  }
+  if (!reduce_mean_parent) return false;
+  for (auto out = add.OutputNodesBegin(); out != add.OutputNodesEnd(); ++out) {
+    if (out->OpType() == "Sqrt") return true;
+  }
+  return false;
+}
+}  // namespace
+#endif
+
 std::vector<std::unique_ptr<ComputeCapability>>
 SystolicExecutionProvider::GetCapability(const onnxruntime::GraphViewer& graph,
                                     const std::vector<const KernelRegistry*>& kernel_registries) const {
@@ -173,6 +200,19 @@ SystolicExecutionProvider::GetCapability(const onnxruntime::GraphViewer& graph,
           const auto* node = graph.GetNode(nodes[0]);
           return node && node->Domain() == kOnnxDomain &&
                  (node->OpType() == "Add" || node->OpType() == "AddRelu");
+        }), result.end());
+  } else if (std::getenv("ORT_SYSTOLIC_FP32_ADD_KEEP_LN") != nullptr &&
+             std::strcmp(std::getenv("ORT_SYSTOLIC_FP32_ADD_KEEP_LN"), "1") == 0) {
+    // ORT_SYSTOLIC_FP32_ADD_KEEP_LN=1 (opt-in; unset keeps the previous behaviour):
+    // claim bias and residual Adds, but leave the Adds of each LayerNorm pattern on
+    // the CPU EP so that LayerNormFusion still fuses the whole pattern.
+    result.erase(std::remove_if(result.begin(), result.end(),
+        [&](const std::unique_ptr<ComputeCapability>& capability) {
+          const auto& nodes = capability->sub_graph->nodes;
+          if (nodes.size() != 1) return false;
+          const auto* node = graph.GetNode(nodes[0]);
+          return node && node->Domain() == kOnnxDomain && node->OpType() == "Add" &&
+                 IsLayerNormPatternAdd(*node);
         }), result.end());
   }
 #endif
